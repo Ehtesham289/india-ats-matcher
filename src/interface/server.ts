@@ -13,6 +13,7 @@ import { installFixtures, offlineProvider } from "./fixtures.js";
 import type { ProgressEvent } from "../orchestrator/events.js";
 import type { Blackboard } from "../state/blackboard.js";
 import { ProfileSummary, StructuredResume } from "../schemas/profile.js";
+import { isPreset, withPreset } from "../config/models.js";
 
 /**
  * L4, over HTTP. The terminal interface and this one consume the same
@@ -25,6 +26,43 @@ import { ProfileSummary, StructuredResume } from "../schemas/profile.js";
  */
 const here = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(here, "web");
+
+/** What a résumé can be. Reading a path is refused for anything else: an
+ *  `.env` or a key file is text too, and the console must not become a way
+ *  to read one. */
+const RESUME_EXTENSIONS = new Set([".pdf", ".docx", ".txt", ".md", ".json"]);
+
+/** Run ids name directories under the output root, so they never contain a
+ *  dot or a separator. */
+const RUN_ID = /^[A-Za-z0-9_-]{1,80}$/;
+
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+function hostnameOf(host: string): string {
+  const m = /^(\[[^\]]+\]|[^:]+)(?::\d+)?$/.exec(host.trim().toLowerCase());
+  return m ? m[1]! : "";
+}
+
+/**
+ * The console can read local files, render documents and spend API credit,
+ * so it answers only the page it served, on this machine.
+ *
+ * - The Host must be a loopback name, unless the operator chose to listen
+ *   beyond this machine. A DNS-rebinding page arrives under its own hostname.
+ * - A cross-site Origin is refused. Without this, any page open in the same
+ *   browser could POST to localhost and start a paid run.
+ */
+export function requestAllowed(headers: http.IncomingHttpHeaders, anyHost = false): boolean {
+  const host = headers.host ?? "";
+  if (!anyHost && !LOOPBACK.has(hostnameOf(host))) return false;
+  const origin = headers.origin;
+  if (origin === undefined) return true;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false; // includes the opaque origin "null"
+  }
+}
 
 interface RunChannel {
   events: ProgressEvent[];
@@ -104,6 +142,8 @@ export interface ServerOptions {
   fixtures: boolean;
   /** Heuristics instead of a model. Implied by `fixtures`, and by having no key. */
   offline?: boolean;
+  /** Listening beyond loopback (HOST set to a LAN address), so any Host is accepted. */
+  anyHost?: boolean;
 }
 
 export function createServer(opts: ServerOptions) {
@@ -121,10 +161,14 @@ export function createServer(opts: ServerOptions) {
     });
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    if (!requestAllowed(req.headers, opts.anyHost === true)) {
+      return json(res, 403, { error: "this console only answers its own page on this machine" });
+    }
+    const url = new URL(req.url ?? "/", "http://localhost");
     try {
       await route(url, req, res);
     } catch (err) {
+      if (err instanceof BodyError) return json(res, err.status, { error: err.message });
       json(res, 500, { error: (err as Error).message });
     }
   });
@@ -320,14 +364,17 @@ export function createServer(opts: ServerOptions) {
         if (body.remoteOk === undefined) body.remoteOk = pb.preferences?.remote_ok;
       }
 
-      // Set before the run so tier resolution and the funnel caps pick it up.
-      if (body.preset === "cheap" || body.preset === "balanced" || body.preset === "thorough") {
-        process.env.JOBSEARCH_PRESET = body.preset;
-      }
+      // Scoped to this run, so tier resolution and the funnel caps pick it up
+      // without reaching into any other run.
+      const preset = isPreset(body.preset) ? body.preset : undefined;
       if (!body.brief?.trim()) return json(res, 400, { error: "brief is required" });
 
       let resumeText = body.resumeText?.trim() || undefined;
       if (!resumeText && body.resumePath?.trim()) {
+        const ext = path.extname(body.resumePath.trim()).toLowerCase();
+        if (!RESUME_EXTENSIONS.has(ext)) {
+          return json(res, 400, { error: `a résumé path must end in .pdf, .docx, .txt, .md or .json, not '${ext || "no extension"}'` });
+        }
         try {
           const { text } = await extractText(path.resolve(body.resumePath.trim()));
           resumeText = text;
@@ -343,10 +390,11 @@ export function createServer(opts: ServerOptions) {
       // Fire and forget: the client follows the SSE stream. Errors land on the
       // stream as a run_finished with status "failed", never as a dropped
       // connection with no explanation.
-      void systemFor(runId)
-        .search({
+      const brief = body.brief;
+      const run = () =>
+        systemFor(runId).search({
           runId,
-          brief: body.brief,
+          brief,
           resumeText,
           locations: body.locations
             ? body.locations.split(/[,\n]/).map((x) => x.trim()).filter(Boolean)
@@ -360,7 +408,8 @@ export function createServer(opts: ServerOptions) {
           excludeJobIds,
           broaden,
           parsedResume: inherited,
-        })
+        });
+      void withPreset(preset, run)
         .catch((err: Error) => {
           hub.emit(runId, { type: "run_finished", status: "failed", summary: err.message, skipped: [] });
         })
@@ -370,7 +419,7 @@ export function createServer(opts: ServerOptions) {
 
     /* ── start a tailoring run ────────────────────────────────────────── */
     if (req.method === "POST" && pathname === "/api/tailor") {
-      const body = await readJson<{ searchRunId?: string; jobId?: string }>(req);
+      const body = await readJson<{ searchRunId?: string; jobId?: string; preset?: string }>(req);
       if (!body.searchRunId || !body.jobId) return json(res, 400, { error: "searchRunId and jobId are required" });
 
       const runId = `${body.searchRunId}_tailor_${body.jobId.slice(0, 8)}`;
@@ -380,8 +429,9 @@ export function createServer(opts: ServerOptions) {
       hub.open(runId, "tailor", body.searchRunId);
       json(res, 202, { runId });
 
-      void systemFor(runId)
-        .tailor({ searchRunId: body.searchRunId, jobId: body.jobId })
+      void withPreset(isPreset(body.preset) ? body.preset : undefined, () =>
+        systemFor(runId).tailor({ searchRunId: body.searchRunId!, jobId: body.jobId! }),
+      )
         .catch((err: Error) => {
           hub.emit(runId, { type: "run_finished", status: "failed", summary: err.message, skipped: [] });
         })
@@ -408,7 +458,7 @@ export function createServer(opts: ServerOptions) {
     // who answered the question watched the run sit there forever with the
     // render and apply nodes never dispatched, and no PDF.
     if (req.method === "POST" && pathname === "/api/continue") {
-      const body = await readJson<{ runId?: string }>(req);
+      const body = await readJson<{ runId?: string; preset?: string }>(req);
       if (!body.runId) return json(res, 400, { error: "runId is required" });
 
       const run = store.getRun(body.runId);
@@ -441,8 +491,9 @@ export function createServer(opts: ServerOptions) {
       hub.reopen(body.runId, body.runId.includes("_tailor_") ? "tailor" : "search");
       json(res, 202, { runId: body.runId, answers: Object.keys(answers).length });
 
-      void systemFor(body.runId)
-        .resume({ runId: body.runId, answers })
+      void withPreset(isPreset(body.preset) ? body.preset : undefined, () =>
+        systemFor(body.runId!).resume({ runId: body.runId!, answers }),
+      )
         .catch((err: Error) => {
           hub.emit(body.runId!, { type: "run_finished", status: "failed", summary: err.message, skipped: [] });
         })
@@ -550,11 +601,19 @@ export function createServer(opts: ServerOptions) {
       const runId = url.searchParams.get("run");
       const name = url.searchParams.get("name");
       if (!runId || !name) return json(res, 400, { error: "run and name are required" });
-      // Resolved and re-checked against the output root: a crafted `name` must
-      // not be able to read outside it.
-      const root = path.resolve(env.outDir, runId);
+      // Both halves are checked. A crafted `name` is reduced to a basename, and
+      // `run` must be a plain id: before this, `run=../../somewhere` moved the
+      // root itself, and the containment check then passed by construction.
+      if (!RUN_ID.test(runId)) return json(res, 400, { error: "bad run id" });
+      const outRoot = path.resolve(env.outDir);
+      const root = path.resolve(outRoot, runId);
       const file = path.resolve(root, path.basename(name));
-      if (!file.startsWith(root + path.sep)) return json(res, 400, { error: "bad path" });
+      if (!root.startsWith(outRoot + path.sep) || !file.startsWith(root + path.sep)) {
+        return json(res, 400, { error: "bad path" });
+      }
+      if (![".pdf", ".docx", ".json"].includes(path.extname(file).toLowerCase())) {
+        return json(res, 400, { error: "only rendered résumés are served" });
+      }
       try {
         const data = await fsp.readFile(file);
         res.writeHead(200, {
@@ -613,12 +672,22 @@ function json(res: http.ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
+/** A request the client got wrong: answered with its status, not a 500. */
+class BodyError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 async function readBody(req: http.IncomingMessage, limit: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > limit) throw new Error(`upload exceeds ${Math.round(limit / 1e6)}MB`);
+    if (size > limit) throw new BodyError(413, `upload exceeds ${Math.round(limit / 1e6)}MB`);
     chunks.push(chunk as Buffer);
   }
   return Buffer.concat(chunks);
@@ -630,11 +699,15 @@ async function readJson<T>(req: http.IncomingMessage): Promise<T> {
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
     // A resume pasted into a textarea is the largest thing this accepts.
-    if (size > 2_000_000) throw new Error("request body too large");
+    if (size > 2_000_000) throw new BodyError(413, "request body too large");
     chunks.push(chunk as Buffer);
   }
   if (chunks.length === 0) return {} as T;
-  return JSON.parse(Buffer.concat(chunks).toString("utf8")) as T;
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as T;
+  } catch {
+    throw new BodyError(400, "request body is not valid JSON");
+  }
 }
 
 /* ── entrypoint ───────────────────────────────────────────────────────── */
@@ -644,11 +717,19 @@ if (isMain) {
   const fixtures = process.argv.includes("--fixtures");
   const forcedOffline = process.argv.includes("--offline");
   const port = Number(process.env.PORT ?? 4173);
+  // This machine only, by default. HOST=0.0.0.0 opens it to the network on
+  // purpose; anyone who can reach it can then read rendered résumés and start
+  // runs on your API key.
+  const host = process.env.HOST ?? "127.0.0.1";
+  const anyHost = !["127.0.0.1", "localhost", "::1"].includes(host);
   const offline = fixtures || forcedOffline || !env.hasApiKey;
 
-  const { server } = createServer({ fixtures, offline: forcedOffline });
-  server.listen(port, () => {
+  const { server } = createServer({ fixtures, offline: forcedOffline, anyHost });
+  server.listen(port, host, () => {
     console.log(`\n  india-ats-matcher console  http://localhost:${port}`);
+    if (anyHost) {
+      console.log(`  WARNING: listening on ${host}. Anyone on this network can use this console and your API key.`);
+    }
     console.log(
       `  model:  ${offline ? "heuristics (no API key needed)" : "Anthropic, tiered"}\n` +
         `  jobs:   ${fixtures ? "local samples in fixtures/jobs" : "real ATS boards in the registry"}`,

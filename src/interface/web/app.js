@@ -589,7 +589,7 @@ async function onSearch(e) {
 async function onTailor(jobId) {
   if (!state.searchRunId) return;
   state.tailoringJobId = jobId;
-  const { runId, error } = await postJson("/api/tailor", { searchRunId: state.searchRunId, jobId });
+  const { runId, error } = await postJson("/api/tailor", { searchRunId: state.searchRunId, jobId, preset: el.preset.value });
   if (error && !runId) {
     alert(error);
     return;
@@ -1026,7 +1026,7 @@ function renderResults(run) {
       `seniority delta ${r.deterministic.seniority_delta}y · confidence ${r.confidence}</p>` +
       `<div class="result__actions">` +
       `<button class="btn btn--small btn--primary" type="button" data-tailor="${escape(r.job_id)}">Tailor résumé</button>` +
-      `<a href="${escape(r.url)}" target="_blank" rel="noopener">posting ↗</a>` +
+      (safeHref(r.url) ? `<a href="${escape(safeHref(r.url))}" target="_blank" rel="noopener noreferrer">posting ↗</a>` : "") +
       `</div></div>`;
 
     li.querySelector(".result__head").addEventListener("click", () => {
@@ -1134,7 +1134,7 @@ async function answer(runId, id, text) {
   await postJson("/api/answer", { runId, id, text });
 
   if (q?.blocking && (state.lastRun?.status === "awaiting_user" || state.lastRun?.status === "partial")) {
-    const { runId: resumed, error } = await postJson("/api/continue", { runId });
+    const { runId: resumed, error } = await postJson("/api/continue", { runId, preset: el.preset.value });
     if (resumed) {
       // Re-attach to the stream: the resumed run emits into the same channel.
       follow(runId, { keepSearch: true });
@@ -1150,7 +1150,7 @@ async function answer(runId, id, text) {
 
 /** Continues a paused run from the banner, without answering anything new. */
 async function continueRun(runId) {
-  const { runId: resumed, error } = await postJson("/api/continue", { runId });
+  const { runId: resumed, error } = await postJson("/api/continue", { runId, preset: el.preset.value });
   if (resumed) follow(runId, { keepSearch: true });
   else if (error) alert(error);
 }
@@ -1355,6 +1355,20 @@ async function postJson(url, body) {
 
 function shortModel(m) {
   return String(m).replace(/^scripted:/, "~").replace(/^claude-/, "");
+}
+
+/**
+ * Posting links come from third-party job boards and career pages. Escaping
+ * stops HTML injection but not a `javascript:` URL, which would run inside this
+ * console when clicked, so only http(s) links are ever rendered.
+ */
+function safeHref(url) {
+  try {
+    const u = new URL(String(url ?? ""));
+    return u.protocol === "https:" || u.protocol === "http:" ? u.href : "";
+  } catch {
+    return "";
+  }
 }
 
 function escape(s) {

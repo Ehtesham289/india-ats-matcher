@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 /**
  * §4 Model tiering. Cheap fast model for extraction and classification, mid
  * model for scoring, strongest model for tailoring and planning. Which model
@@ -103,9 +104,28 @@ export const PRESETS: Record<Preset, { tiers: Record<Tier, string>; analysisTopK
   },
 };
 
+const presetScope = new AsyncLocalStorage<Preset>();
+
+export function isPreset(p: unknown): p is Preset {
+  return p === "cheap" || p === "balanced" || p === "thorough";
+}
+
+/**
+ * Runs `fn` with `preset` in force for everything it awaits.
+ *
+ * The console used to set JOBSEARCH_PRESET on the process, so a second run
+ * started with another preset changed the models and funnel caps of the run
+ * already in flight. A scope belongs to one run and nothing else.
+ */
+export function withPreset<T>(preset: Preset | undefined, fn: () => T): T {
+  return preset ? presetScope.run(preset, fn) : fn();
+}
+
 export function currentPreset(): Preset {
+  const scoped = presetScope.getStore();
+  if (scoped) return scoped;
   const p = process.env.JOBSEARCH_PRESET;
-  return p === "cheap" || p === "thorough" ? p : "balanced";
+  return isPreset(p) ? p : "balanced";
 }
 
 export function modelFor(tier: Tier): ModelSpec {

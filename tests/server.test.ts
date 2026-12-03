@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
+import http from "node:http";
 import type { Server } from "node:http";
 
 /**
@@ -300,12 +301,98 @@ describe("console HTTP surface", () => {
 
   it("refuses to serve a file outside the run's output directory", async () => {
     const res = await fetch(`${base}/api/file?run=abc&name=${encodeURIComponent("../../../../etc/passwd")}`);
-    expect(res.status).toBe(404);
+    // Refused before it is looked up: reduced to a basename, and not a rendered résumé.
+    expect(res.status).toBe(400);
+    const pdf = await fetch(`${base}/api/file?run=abc&name=${encodeURIComponent("../../../../tmp/cv.pdf")}`);
+    expect(pdf.status).toBe(404);
   });
 
   it("404s an unknown route rather than hanging", async () => {
     const res = await fetch(`${base}/api/nope`);
     expect(res.status).toBe(404);
     expect(((await res.json()) as any).error).toContain("no route");
+  });
+});
+
+/**
+ * The console reads local files and spends API credit, so it must answer only
+ * the page it served on this machine: not a page on the LAN, not another site
+ * open in the same browser, and not a crafted path.
+ */
+describe("the console answers only its own page", () => {
+  /** fetch() refuses to set Host, so these go through node:http directly. */
+  function raw(
+    method: string,
+    pathAndQuery: string,
+    headers: Record<string, string> = {},
+    body?: string,
+  ): Promise<{ status: number; body: string }> {
+    const { port } = new URL(base);
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        { host: "127.0.0.1", port: Number(port), method, path: pathAndQuery, headers },
+        (res) => {
+          let data = "";
+          res.on("data", (c) => (data += c));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: data }));
+        },
+      );
+      req.on("error", reject);
+      if (body) req.write(body);
+      req.end();
+    });
+  }
+
+  it("refuses a request addressed to another hostname (DNS rebinding)", async () => {
+    const res = await raw("GET", "/api/config", { host: "attacker.example:4173" });
+    expect(res.status).toBe(403);
+  });
+
+  it("refuses a request from another site open in the same browser", async () => {
+    const res = await raw(
+      "POST",
+      "/api/search",
+      { "content-type": "text/plain", origin: "https://attacker.example" },
+      JSON.stringify({ brief: "anything" }),
+    );
+    expect(res.status).toBe(403);
+    expect((await raw("GET", "/api/config", { origin: "null" })).status).toBe(403);
+  });
+
+  it("still answers its own page", async () => {
+    const { host } = new URL(base);
+    const res = await raw("GET", "/api/config", { host, origin: base });
+    expect(res.status).toBe(200);
+  });
+
+  it("will not serve a file by moving the run directory", async () => {
+    for (const run of ["../..", "..%2F..", "run_x/../../.."]) {
+      const res = await fetch(`${base}/api/file?run=${encodeURIComponent(run)}&name=package.json`);
+      expect(res.status, run).toBe(400);
+    }
+  });
+
+  it("serves rendered résumés only, never other file types", async () => {
+    const res = await fetch(`${base}/api/file?run=run_00000000&name=web.sqlite`);
+    expect(res.status).toBe(400);
+  });
+
+  it("will not read a non-résumé file by path", async () => {
+    const res = await fetch(`${base}/api/search`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ brief: "Backend engineer", resumePath: ".env.example" }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/must end in/);
+  });
+
+  it("answers malformed JSON with 400, not a server error", async () => {
+    const res = await fetch(`${base}/api/search`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not json",
+    });
+    expect(res.status).toBe(400);
   });
 });

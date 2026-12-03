@@ -373,6 +373,22 @@ replay from the persisted trace and read the same way a live one did.
 | `POST /api/answer` | record an answer to an escalation |
 | `GET /api/file?run=&name=` | the rendered PDF/DOCX, path-guarded |
 
+**It answers this machine only.** The console can read a résumé from disk,
+render documents and spend API credit, so by default it:
+
+- listens on `127.0.0.1`, not on your Wi-Fi network. `HOST=0.0.0.0` opens it on
+  purpose and prints a warning, because anyone who can reach it can then use
+  your API key;
+- refuses requests addressed to any other hostname (DNS rebinding) and requests
+  from any other site open in the same browser;
+- serves only rendered résumés from its own output folder, and reads a résumé
+  by path only if it is a `.pdf`, `.docx`, `.txt`, `.md` or `.json` file;
+- renders posting links only when they are `http(s)`, since job data comes from
+  third-party boards and career pages.
+
+Each search, tailoring run and resumed run keeps its own cost preset, so two
+runs started with different presets cannot change each other's models.
+
 ## CLI
 
 ```
@@ -406,6 +422,9 @@ Run it with `npm run cli -- <command>`, or as `india-ats-matcher <command>` afte
 | `JOBSEARCH_BROADEN_THRESHOLD` | `10` | Survivors below this trigger one broadening replan |
 | `JOBSEARCH_HARVEST_FANIN_MS` | `120000` | Fan-in deadline; slow sources are abandoned |
 | `JOBSEARCH_OFFLINE` | — | `1` makes every fetch fail fast; used by the test suite |
+| `JOBSEARCH_MAX_BODY_MB` | `25` | Largest response read from a job board; anything bigger is a failed source, not a crash |
+| `HOST` | `127.0.0.1` | Console address. Anything other than loopback exposes it to your network |
+| `PORT` | `4173` | Console port |
 
 ### What it searches, and what it will not
 
@@ -459,7 +478,7 @@ Agents declare a *tier*, never a model id, so retiering is configuration.
 ## Tests
 
 ```bash
-npm test          # 199 tests, ~6s, no network, no API key
+npm test          # 210 tests, ~6s, no network, no API key
 npm run typecheck
 ```
 

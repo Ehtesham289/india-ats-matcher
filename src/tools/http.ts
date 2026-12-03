@@ -106,7 +106,13 @@ async function once(url: string, timeoutMs: number, opts: FetchOptions): Promise
         ...opts.headers,
       },
     });
-    const body = await res.text();
+    const body = await readCapped(res);
+    if (body === null) {
+      ctrl.abort();
+      // Not retried: the status is the server's own, and asking again would
+      // only download the same oversized answer again.
+      return { ok: false, status: res.status, url: res.url || url, body: "", latencyMs: 0, error: `response larger than ${maxBodyMb()} MB` };
+    }
     return { ok: res.ok, status: res.status, url: res.url || url, body, latencyMs: 0 };
   } catch (err) {
     const message = (err as Error).name === "AbortError" ? `timeout after ${timeoutMs}ms` : (err as Error).message;
@@ -115,6 +121,36 @@ async function once(url: string, timeoutMs: number, opts: FetchOptions): Promise
     clearTimeout(timer);
     opts.signal?.removeEventListener("abort", onOuterAbort);
   }
+}
+
+/**
+ * The largest real listing pages (big Workday tenants) are a few megabytes. A
+ * board that answers with far more is broken or hostile, and reading it whole
+ * would take the process down with it.
+ */
+function maxBodyMb(): number {
+  return Number(process.env.JOBSEARCH_MAX_BODY_MB) || 25;
+}
+
+/** The body as text, or null once it passes the cap. */
+async function readCapped(res: Response): Promise<string | null> {
+  const limit = maxBodyMb() * 1024 * 1024;
+  if (Number(res.headers.get("content-length")) > limit) return null;
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
 export async function fetchJson<T>(url: string, opts: FetchOptions = {}): Promise<{ ok: boolean; data: T | null; res: FetchResult }> {
